@@ -1,0 +1,27 @@
+name: Keep-alive (Streamlit Cloud)
+
+on:
+  schedule:
+    # Twice a day so the free Streamlit Cloud app does not hibernate
+    - cron: "41 11,23 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright
+          playwright install chromium --with-deps
+      - name: Wake and verify the live app
+        run: python scripts/wake_streamlit.py
