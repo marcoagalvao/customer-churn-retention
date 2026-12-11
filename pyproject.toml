@@ -1,0 +1,19 @@
+[project]
+name = "customer-churn-retention"
+version = "1.0.0"
+description = "Customer retention decision system: churn risk, profit-optimal targeting and SHAP explanations."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
