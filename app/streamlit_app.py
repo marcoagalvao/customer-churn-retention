@@ -1,810 +1,583 @@
-import streamlit as st
-import pandas as pd
-import joblib
-import plotly.express as px
+"""Customer Retention Studio: churn risk, profit-optimal targeting and SHAP explanations.
 
-# =========================
-# CONFIGURAÇÃO DA PÁGINA
-# =========================
-st.set_page_config(
-    page_title="Previsão de Churn",
-    page_icon="📉",
-    layout="wide"
+Run from the repository root:
+
+    streamlit run app/streamlit_app.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import streamlit as st  # noqa: E402
+
+from app import charts, ui  # noqa: E402
+from src.config import (  # noqa: E402
+    ADDON_SERVICES,
+    DEFAULT_ASSUMPTIONS,
+    FEATURE_LABELS,
+    HOLDOUT_PATH,
+    ID_COL,
+    INPUT_COLUMNS,
+    OOF_PATH,
+    SAMPLE_BATCH,
+    RetentionAssumptions,
+)
+from src.economics import gains_table, optimal_threshold, profit_curve  # noqa: E402
+from src.inference import (  # noqa: E402
+    explain_customer,
+    load_metadata,
+    score_customers,
 )
 
-# =========================
-# CARREGAR MODELO
-# =========================
-model = joblib.load("models/churn_model.pkl")
+st.set_page_config(page_title="Customer Retention Studio", page_icon="📉", layout="wide")
+st.markdown(ui.CSS, unsafe_allow_html=True)
 
-# =========================
-# FUNÇÕES AUXILIARES
-# =========================
-def classify_risk(prob):
-    if prob < 0.30:
-        return "Baixo"
-    elif prob < 0.60:
-        return "Médio"
-    return "Alto"
+META = load_metadata()
 
+ADDON_LABELS = {
+    "OnlineSecurity": "Online security",
+    "OnlineBackup": "Online backup",
+    "DeviceProtection": "Device protection",
+    "TechSupport": "Tech support",
+    "StreamingTV": "Streaming TV",
+    "StreamingMovies": "Streaming movies",
+}
 
-def yes_no(value: bool) -> str:
-    return "Yes" if value else "No"
-
-
-def format_brl(value: float) -> str:
-    return f"R$ {value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-
-def prepare_batch_input(df_batch, feature_columns):
-    df_batch = df_batch.copy()
-    df_batch = pd.get_dummies(df_batch, drop_first=True)
-    df_batch = df_batch.reindex(columns=feature_columns, fill_value=0)
-    return df_batch
-
-
-def style_risk_table(df):
-    def risk_color(val):
-        if val == "Alto":
-            return "background-color: #5c1f1f; color: white; font-weight: bold;"
-        elif val == "Médio":
-            return "background-color: #6b5b1e; color: white; font-weight: bold;"
-        elif val == "Baixo":
-            return "background-color: #1f4d2e; color: white; font-weight: bold;"
-        return ""
-    return df.style.map(risk_color, subset=["Nível de risco"])
+PRESETS = {
+    "New fiber customer · e-check": {
+        "gender": "Female", "senior": True, "partner": False, "dependents": False, "tenure": 4,
+        "monthly": 95.0, "phone": True, "multiple_lines": True, "internet": "Fiber optic",
+        "addons": [], "contract": "Month-to-month", "paperless": True,
+        "payment": "Electronic check",
+    },
+    "Mid-tenure DSL family": {
+        "gender": "Male", "senior": False, "partner": True, "dependents": True, "tenure": 12,
+        "monthly": 70.0, "phone": True, "multiple_lines": False, "internet": "DSL",
+        "addons": ["OnlineSecurity", "TechSupport"], "contract": "Month-to-month",
+        "paperless": True, "payment": "Electronic check",
+    },
+    "Loyal two-year customer": {
+        "gender": "Female", "senior": False, "partner": True, "dependents": False, "tenure": 60,
+        "monthly": 85.0, "phone": True, "multiple_lines": True, "internet": "Fiber optic",
+        "addons": ["OnlineSecurity", "OnlineBackup", "TechSupport", "StreamingTV"],
+        "contract": "Two year", "paperless": False, "payment": "Credit card (automatic)",
+    },
+}  # fmt: skip
 
 
-def build_input_dataframe(
-    tenure,
-    monthly_charges,
-    total_charges,
-    senior_citizen_bool,
-    partner_bool,
-    dependents_bool,
-    contract,
-    internet_service,
-    tech_support_bool,
-    online_security_bool,
-    paperless_billing_bool,
-    payment_method,
-    feature_columns
-):
-    senior_citizen = 1 if senior_citizen_bool else 0
-    partner = yes_no(partner_bool)
-    dependents = yes_no(dependents_bool)
-    tech_support = yes_no(tech_support_bool)
-    online_security = yes_no(online_security_bool)
-    paperless_billing = yes_no(paperless_billing_bool)
-
-    input_data = {col: 0 for col in feature_columns}
-
-    input_data["SeniorCitizen"] = senior_citizen
-    input_data["tenure"] = tenure
-    input_data["MonthlyCharges"] = monthly_charges
-    input_data["TotalCharges"] = total_charges
-
-    if partner == "Yes":
-        input_data["Partner_Yes"] = 1
-
-    if dependents == "Yes":
-        input_data["Dependents_Yes"] = 1
-
-    if internet_service == "Fiber optic":
-        input_data["InternetService_Fiber optic"] = 1
-    elif internet_service == "No":
-        input_data["InternetService_No"] = 1
-
-    if online_security == "Yes":
-        input_data["OnlineSecurity_Yes"] = 1
-
-    if tech_support == "Yes":
-        input_data["TechSupport_Yes"] = 1
-
-    if paperless_billing == "Yes":
-        input_data["PaperlessBilling_Yes"] = 1
-
-    if contract == "One year":
-        input_data["Contract_One year"] = 1
-    elif contract == "Two year":
-        input_data["Contract_Two year"] = 1
-
-    if payment_method == "Credit card (automatic)":
-        input_data["PaymentMethod_Credit card (automatic)"] = 1
-    elif payment_method == "Electronic check":
-        input_data["PaymentMethod_Electronic check"] = 1
-    elif payment_method == "Mailed check":
-        input_data["PaymentMethod_Mailed check"] = 1
-
-    return pd.DataFrame([input_data])
+def apply_preset(name: str) -> None:
+    for key, value in PRESETS[name].items():
+        st.session_state[f"f_{key}"] = value
 
 
-def run_individual_prediction(
-    tenure,
-    monthly_charges,
-    total_charges,
-    senior_citizen_bool,
-    partner_bool,
-    dependents_bool,
-    contract,
-    internet_service,
-    tech_support_bool,
-    online_security_bool,
-    paperless_billing_bool,
-    payment_method,
-    feature_columns
-):
-    input_df = build_input_dataframe(
-        tenure=tenure,
-        monthly_charges=monthly_charges,
-        total_charges=total_charges,
-        senior_citizen_bool=senior_citizen_bool,
-        partner_bool=partner_bool,
-        dependents_bool=dependents_bool,
-        contract=contract,
-        internet_service=internet_service,
-        tech_support_bool=tech_support_bool,
-        online_security_bool=online_security_bool,
-        paperless_billing_bool=paperless_billing_bool,
-        payment_method=payment_method,
-        feature_columns=feature_columns
+if "f_tenure" not in st.session_state:
+    apply_preset("Mid-tenure DSL family")
+
+
+@st.cache_data
+def load_predictions(path: str) -> pd.DataFrame:
+    return pd.read_csv(path)
+
+
+def money(value: float) -> str:
+    sign = "-" if value < 0 else ""
+    return f"{sign}${abs(value):,.0f}"
+
+
+# ---------------------------------------------------------------- sidebar
+with st.sidebar:
+    st.markdown("### Retention assumptions")
+    st.caption(
+        "Used by every tab: expected value per customer, batch ranking and the profit curve."
+    )
+    offer_cost = st.slider(
+        "Offer cost per contacted customer ($)", 5, 200, int(DEFAULT_ASSUMPTIONS.offer_cost), 5,
+        help="Incentive plus contact cost. Paid for every customer contacted, churner or not.",
+    )  # fmt: skip
+    success_rate = st.slider(
+        "Offer success rate (%)", 5, 80, int(DEFAULT_ASSUMPTIONS.success_rate * 100), 5,
+        help="Share of customers who would have churned and stay because of the offer.",
+    ) / 100  # fmt: skip
+    horizon = st.slider(
+        "Revenue horizon (months)", 3, 36, DEFAULT_ASSUMPTIONS.horizon_months, 1,
+        help="Revenue saved by keeping a churner = MonthlyCharges × horizon.",
+    )  # fmt: skip
+    assumptions = RetentionAssumptions(offer_cost, success_rate, horizon)
+    st.caption(
+        f"Defaults: ${DEFAULT_ASSUMPTIONS.offer_cost:.0f} offer, "
+        f"{DEFAULT_ASSUMPTIONS.success_rate:.0%} success, {DEFAULT_ASSUMPTIONS.horizon_months} months. "
+        "Illustrative values, not measured ones."
+    )
+    st.divider()
+    st.markdown(
+        "[GitHub repository](https://github.com/marcoagalvao/customer-churn-retention) · "
+        "Built by [Marco Galvão](https://marcogalvao.com.br)"
     )
 
-    prediction = model.predict(input_df)[0]
-    probability = model.predict_proba(input_df)[0][1]
-    risk_level = classify_risk(probability)
-
-    st.subheader("Resultado da previsão")
-
-    metric_col1, metric_col2, metric_col3 = st.columns(3)
-
-    with metric_col1:
-        st.metric("Probabilidade de churn", f"{probability:.2%}")
-
-    with metric_col2:
-        st.metric("Nível de risco", risk_level)
-
-    with metric_col3:
-        st.metric("Cobrança acumulada estimada", format_brl(total_charges))
-
-    st.progress(float(probability))
-
-    if risk_level == "Alto":
-        st.error("Cliente com alto risco de churn.")
-    elif risk_level == "Médio":
-        st.warning("Cliente com risco moderado de churn.")
-    else:
-        st.success("Cliente com baixo risco de churn.")
-
-    st.markdown("### Interpretação")
-
-    insights = []
-
-    if contract == "Month-to-month":
-        insights.append("- Contratos mensais costumam apresentar maior risco de churn.")
-
-    if tech_support_bool is False:
-        insights.append("- A ausência de suporte técnico está associada a maior cancelamento.")
-
-    if online_security_bool is False:
-        insights.append("- Clientes sem segurança online tendem a apresentar maior risco.")
-
-    if monthly_charges > 80:
-        insights.append("- Cobranças mensais elevadas podem aumentar a probabilidade de churn.")
-
-    if tenure < 12:
-        insights.append("- Clientes recentes costumam apresentar maior chance de cancelamento.")
-
-    if internet_service == "Fiber optic":
-        insights.append("- Clientes com internet fibra ótica podem apresentar maior risco em comparação a outros perfis.")
-
-    if not insights:
-        insights.append("- O perfil informado não apresenta sinais fortes de risco entre os principais drivers analisados.")
-
-    for insight in insights:
-        st.write(insight)
-
-    with st.expander("Ver dados processados da previsão"):
-        st.dataframe(input_df, use_container_width=True)
-
-
-# =========================
-# SIDEBAR
-# =========================
-st.sidebar.subheader("Ações rápidas")
-fill_example = st.sidebar.button("Preencher exemplo de alto risco")
-
-# =========================
-# TÍTULO
-# =========================
-st.title("📉 Previsão de Churn de Clientes")
+# ---------------------------------------------------------------- header
+fm = META["final_model"]["holdout"]
+biz = META["business"]
 st.markdown(
-    """
-    Sistema interativo para estimar a probabilidade de cancelamento de clientes,
-    com foco em **retenção**, **priorização de risco** e **apoio à tomada de decisão**.
-    """
+    '<div class="eyebrow">Customer retention · IBM Telco churn data</div>', unsafe_allow_html=True
+)
+st.title("Customer Retention Studio")
+st.markdown(
+    '<div class="lede">Who is about to leave, how much revenue is at stake, who is worth an offer and '
+    "why each customer is at risk. A calibrated XGBoost pipeline turns customer data into a "
+    "profit-ranked retention list.</div>",
+    unsafe_allow_html=True,
+)
+st.markdown(
+    ui.pills(
+        [
+            f"Holdout ROC-AUC {fm['roc_auc']:.3f}",
+            f"PR-AUC {fm['pr_auc']:.3f}",
+            f"Brier {fm['brier']:.3f}",
+            f"Profit-optimal threshold {biz['optimal_threshold']:.2f}",
+            f"Trained on {META['split']['train_rows']:,} customers",
+        ]
+    ),
+    unsafe_allow_html=True,
 )
 
-# =========================
-# FEATURES DO MODELO
-# =========================
-feature_columns = [
-    'SeniorCitizen', 'tenure', 'MonthlyCharges', 'TotalCharges',
-    'gender_Male', 'Partner_Yes', 'Dependents_Yes', 'PhoneService_Yes',
-    'MultipleLines_No phone service', 'MultipleLines_Yes',
-    'InternetService_Fiber optic', 'InternetService_No',
-    'OnlineSecurity_No internet service', 'OnlineSecurity_Yes',
-    'OnlineBackup_No internet service', 'OnlineBackup_Yes',
-    'DeviceProtection_No internet service', 'DeviceProtection_Yes',
-    'TechSupport_No internet service', 'TechSupport_Yes',
-    'StreamingTV_No internet service', 'StreamingTV_Yes',
-    'StreamingMovies_No internet service', 'StreamingMovies_Yes',
-    'Contract_One year', 'Contract_Two year',
-    'PaperlessBilling_Yes',
-    'PaymentMethod_Credit card (automatic)',
-    'PaymentMethod_Electronic check',
-    'PaymentMethod_Mailed check'
-]
+tab_one, tab_batch, tab_biz, tab_card = st.tabs(
+    ["Score a customer", "Batch scoring", "Retention economics", "Model card"]
+)
 
-# =========================
-# ESTADO INICIAL / EXEMPLO
-# =========================
-if "form_defaults" not in st.session_state:
-    st.session_state.form_defaults = {
-        "tenure": 12,
-        "monthly_charges": 70.0,
-        "senior_citizen_bool": False,
-        "partner_bool": True,
-        "dependents_bool": True,
-        "contract_label": "Mensal",
-        "internet_service_label": "DSL",
-        "tech_support_bool": True,
-        "online_security_bool": True,
-        "paperless_billing_bool": True,
-        "payment_label": "Cheque eletrônico"
+# ---------------------------------------------------------------- tab 1: single customer
+with tab_one:
+    st.caption("Start from a profile or edit any field. Results update instantly.")
+    preset_cols = st.columns(len(PRESETS))
+    for col, name in zip(preset_cols, PRESETS, strict=True):
+        col.button(name, on_click=apply_preset, args=(name,), width="stretch")
+
+    left, right = st.columns([1, 1.15], gap="large")
+    with left:
+        with st.container(border=True):
+            st.markdown("##### Account")
+            c1, c2 = st.columns(2)
+            tenure = c1.slider("Tenure (months)", 0, 72, key="f_tenure")
+            monthly = c2.number_input("Monthly charges ($)", 18.0, 120.0, step=1.0, key="f_monthly")
+            contract = c1.selectbox(
+                "Contract", ["Month-to-month", "One year", "Two year"], key="f_contract"
+            )
+            payment = c2.selectbox(
+                "Payment method",
+                [
+                    "Electronic check",
+                    "Mailed check",
+                    "Bank transfer (automatic)",
+                    "Credit card (automatic)",
+                ],
+                key="f_payment",
+            )
+            paperless = st.checkbox("Paperless billing", key="f_paperless")
+            total = round(tenure * monthly, 2)
+            st.caption(f"Total charges estimated as tenure × monthly charges = ${total:,.2f}")
+
+            st.markdown("##### Services")
+            c1, c2 = st.columns(2)
+            phone = c1.toggle("Phone service", key="f_phone")
+            multiple_lines = c2.toggle("Multiple lines", key="f_multiple_lines", disabled=not phone)
+            internet = st.selectbox(
+                "Internet service", ["Fiber optic", "DSL", "No"], key="f_internet"
+            )
+            addons = st.multiselect(
+                "Add-on services",
+                ADDON_SERVICES,
+                format_func=ADDON_LABELS.get,
+                key="f_addons",
+                disabled=internet == "No",
+            )
+
+            st.markdown("##### Customer")
+            c1, c2, c3, c4 = st.columns([1.25, 0.9, 0.95, 1.35], vertical_alignment="bottom")
+            gender = c1.selectbox("Gender", ["Female", "Male"], key="f_gender")
+            senior = c2.checkbox("Senior", key="f_senior")
+            partner = c3.checkbox("Partner", key="f_partner")
+            dependents = c4.checkbox("Dependents", key="f_dependents")
+
+    no_internet = internet == "No"
+    customer = {
+        "gender": gender,
+        "SeniorCitizen": int(senior),
+        "Partner": "Yes" if partner else "No",
+        "Dependents": "Yes" if dependents else "No",
+        "tenure": tenure,
+        "PhoneService": "Yes" if phone else "No",
+        "MultipleLines": ("Yes" if multiple_lines else "No") if phone else "No phone service",
+        "InternetService": internet,
+        **{
+            s: "No internet service" if no_internet else ("Yes" if s in addons else "No")
+            for s in ADDON_SERVICES
+        },
+        "Contract": contract,
+        "PaperlessBilling": "Yes" if paperless else "No",
+        "PaymentMethod": payment,
+        "MonthlyCharges": float(monthly),
+        "TotalCharges": total,
     }
+    row = pd.DataFrame([customer])[INPUT_COLUMNS]
+    scored = score_customers(row, assumptions).iloc[0]
+    explanation = explain_customer(row, top_k=5)
+    p = float(scored["churn_probability"])
 
-if fill_example:
-    st.session_state.form_defaults = {
-        "tenure": 4,
-        "monthly_charges": 95.0,
-        "senior_citizen_bool": True,
-        "partner_bool": False,
-        "dependents_bool": False,
-        "contract_label": "Mensal",
-        "internet_service_label": "Fibra óptica",
-        "tech_support_bool": False,
-        "online_security_bool": False,
-        "paperless_billing_bool": True,
-        "payment_label": "Cheque eletrônico"
-    }
-
-defaults = st.session_state.form_defaults
-
-contract_map = {
-    "Mensal": "Month-to-month",
-    "Anual": "One year",
-    "Dois anos": "Two year"
-}
-
-internet_map = {
-    "DSL": "DSL",
-    "Fibra óptica": "Fiber optic",
-    "Sem internet": "No"
-}
-
-payment_map = {
-    "Cheque eletrônico": "Electronic check",
-    "Cheque enviado por correio": "Mailed check",
-    "Transferência bancária automática": "Bank transfer (automatic)",
-    "Cartão de crédito automático": "Credit card (automatic)"
-}
-
-# =========================
-# ABAS
-# =========================
-tab1, tab2, tab3 = st.tabs(["🔍 Previsão individual", "📂 Previsão em lote", "ℹ️ Sobre o projeto"])
-
-# =========================
-# ABA 1 - PREVISÃO INDIVIDUAL
-# =========================
-with tab1:
-    st.header("🔍 Previsão individual")
-    st.caption("Preencha os dados do cliente para estimar o risco de churn.")
-
-    with st.form("individual_prediction_form"):
-        col1, col2 = st.columns(2)
-
-        with col1:
-            st.markdown("#### Perfil do cliente")
-
-            tenure = st.slider(
-                "Tempo como cliente (meses)",
-                min_value=1,
-                max_value=72,
-                value=defaults["tenure"],
-                help="Número de meses em que o cliente está ativo na empresa."
-            )
-
-            monthly_charges = st.number_input(
-                "Cobrança mensal (R$)",
-                min_value=0.0,
-                value=float(defaults["monthly_charges"]),
-                step=1.0,
-                help="Valor mensal cobrado do cliente."
-            )
-
-            total_charges = round(tenure * monthly_charges, 2)
-            st.metric(
-                "Cobrança total acumulada estimada (R$)",
-                format_brl(total_charges)
-            )
-
-            senior_citizen_bool = st.checkbox(
-                "Cliente é idoso?",
-                value=defaults["senior_citizen_bool"]
-            )
-
-            partner_bool = st.checkbox(
-                "Possui parceiro(a)?",
-                value=defaults["partner_bool"]
-            )
-
-            dependents_bool = st.checkbox(
-                "Possui dependentes?",
-                value=defaults["dependents_bool"]
-            )
-
-        with col2:
-            st.markdown("#### Contrato e serviços")
-
-            contract_label = st.radio(
-                "Tipo de contrato",
-                options=list(contract_map.keys()),
-                horizontal=True,
-                index=list(contract_map.keys()).index(defaults["contract_label"])
-            )
-            contract = contract_map[contract_label]
-
-            internet_service_label = st.selectbox(
-                "Serviço de internet",
-                options=list(internet_map.keys()),
-                index=list(internet_map.keys()).index(defaults["internet_service_label"])
-            )
-            internet_service = internet_map[internet_service_label]
-
-            tech_support_bool = st.checkbox(
-                "Possui suporte técnico?",
-                value=defaults["tech_support_bool"]
-            )
-
-            online_security_bool = st.checkbox(
-                "Possui segurança online?",
-                value=defaults["online_security_bool"]
-            )
-
-            paperless_billing_bool = st.checkbox(
-                "Recebe fatura digital?",
-                value=defaults["paperless_billing_bool"]
-            )
-
-            payment_label = st.selectbox(
-                "Método de pagamento",
-                options=list(payment_map.keys()),
-                index=list(payment_map.keys()).index(defaults["payment_label"])
-            )
-            payment_method = payment_map[payment_label]
-
-        c1, c2 = st.columns([1, 4])
-        with c1:
-            submit_individual = st.form_submit_button("Prever churn")
-
-    if submit_individual:
-        run_individual_prediction(
-            tenure=tenure,
-            monthly_charges=monthly_charges,
-            total_charges=total_charges,
-            senior_citizen_bool=senior_citizen_bool,
-            partner_bool=partner_bool,
-            dependents_bool=dependents_bool,
-            contract=contract,
-            internet_service=internet_service,
-            tech_support_bool=tech_support_bool,
-            online_security_bool=online_security_bool,
-            paperless_billing_bool=paperless_billing_bool,
-            payment_method=payment_method,
-            feature_columns=feature_columns
+    with right:
+        k1, k2 = st.columns(2)
+        k1.markdown(
+            ui.kpi("Churn probability", f"{p:.0%}", f"base rate {META['data']['churn_rate']:.1%}"),
+            unsafe_allow_html=True,
+        )
+        ev = float(scored["expected_value"])
+        k2.markdown(
+            ui.kpi(
+                "Expected value of an offer",
+                money(ev),
+                f"revenue at risk {money(scored['revenue_at_risk'])} over {horizon} months",
+            ),
+            unsafe_allow_html=True,
+        )
+        decision = (
+            "Contact: the offer is expected to pay for itself."
+            if scored["contact"]
+            else "Do not spend on an offer: the expected saving is below its cost."
+        )
+        st.markdown(
+            f"{ui.badge(scored['risk_segment'])}&nbsp; <b>{decision}</b>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'<div class="action" style="margin-top:0.6rem"><b>Recommended action.</b> '
+            f"{scored['recommended_action']}</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown("##### Why this customer is at risk")
+        st.markdown(ui.factor_list(explanation["contributions"]), unsafe_allow_html=True)
+        st.plotly_chart(
+            charts.shap_bar(explanation["all_contributions"], top_k=8, labels=FEATURE_LABELS),
+            width="stretch",
+            config={"displayModeBar": False},
+        )
+        st.markdown(
+            '<div class="note">SHAP values explain the model\'s risk score (log-odds) for this '
+            "customer relative to the average customer. Orange bars push risk up, blue bars pull it "
+            "down. The probability shown is calibrated.</div>",
+            unsafe_allow_html=True,
         )
 
-# =========================
-# ABA 2 - PREVISÃO EM LOTE
-# =========================
-with tab2:
-    st.header("📂 Previsão em lote via CSV")
-    st.write("Faça upload de um arquivo CSV com vários clientes para prever churn em lote.")
-
-    uploaded_file = st.file_uploader("Envie um arquivo CSV", type=["csv"])
-
-    if uploaded_file is not None:
-        batch_raw = pd.read_csv(uploaded_file)
-
-        st.subheader("Prévia do arquivo enviado")
-        st.dataframe(batch_raw.head(), use_container_width=True)
-
-        if st.button("Processar previsão em lote"):
-            try:
-                batch_input = prepare_batch_input(batch_raw, feature_columns)
-
-                batch_pred = model.predict(batch_input)
-                batch_prob = model.predict_proba(batch_input)[:, 1]
-
-                results = batch_raw.copy()
-                results["Previsão churn"] = pd.Series(batch_pred).map({0: "Não", 1: "Sim"})
-                results["Probabilidade de churn"] = batch_prob
-                results["Nível de risco"] = results["Probabilidade de churn"].apply(classify_risk)
-
-                results = results.sort_values(by="Probabilidade de churn", ascending=False)
-
-                total_clients = len(results)
-                high_risk = (results["Nível de risco"] == "Alto").sum()
-                medium_risk = (results["Nível de risco"] == "Médio").sum()
-                low_risk = (results["Nível de risco"] == "Baixo").sum()
-
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Total de clientes", total_clients)
-                m2.metric("Alto risco", high_risk)
-                m3.metric("Médio risco", medium_risk)
-                m4.metric("Baixo risco", low_risk)
-
-                st.subheader("Distribuição de risco de churn")
-
-                risk_counts = results["Nível de risco"].value_counts().reset_index()
-                risk_counts.columns = ["Nível de risco", "Quantidade"]
-
-                color_map = {
-                    "Alto": "#e74c3c",
-                    "Médio": "#f1c40f",
-                    "Baixo": "#2ecc71"
-                }
-
-                fig = px.pie(
-                    risk_counts,
-                    names="Nível de risco",
-                    values="Quantidade",
-                    hole=0.55,
-                    color="Nível de risco",
-                    color_discrete_map=color_map,
-                    title="Distribuição de clientes por nível de risco"
-                )
-
-                fig.update_traces(textposition="inside", textinfo="percent+label")
-                st.plotly_chart(fig, use_container_width=True)
-
-                st.subheader("Resultado das previsões em lote")
-
-                display_results = results.copy()
-                if "Probabilidade de churn" in display_results.columns:
-                    display_results["Probabilidade de churn"] = display_results["Probabilidade de churn"].apply(lambda x: f"{x:.2%}")
-
-                st.dataframe(
-                    style_risk_table(display_results),
-                    use_container_width=True
-                )
-
-                st.subheader("Top 10 clientes com maior risco de churn")
-                top_risk = results.sort_values(
-                    by="Probabilidade de churn",
-                    ascending=False
-                ).head(10).copy()
-
-                top_risk["Probabilidade de churn"] = top_risk["Probabilidade de churn"].apply(lambda x: f"{x:.2%}")
-
-                st.dataframe(
-                    style_risk_table(top_risk),
-                    use_container_width=True
-                )
-
-                csv_result = results.to_csv(index=False).encode("utf-8")
-
-                st.download_button(
-                    label="📥 Baixar resultado em CSV",
-                    data=csv_result,
-                    file_name="batch_churn_predictions.csv",
-                    mime="text/csv"
-                )
-
-            except Exception as e:
-                st.error(f"Erro ao processar o arquivo: {e}")
-
-# =========================
-# ABA 3 - SOBRE O PROJETO
-# =========================
-with tab3:
-    st.header("ℹ️ Sobre o projeto")
-
+# ---------------------------------------------------------------- tab 2: batch
+with tab_batch:
     st.markdown(
-        """
-        Este projeto foi desenvolvido para resolver um problema clássico de negócio:  
-        **identificar clientes com maior probabilidade de cancelamento (churn)**.
-
-        Em muitos setores, como telecom, SaaS, bancos, streaming e assinaturas,
-        perder clientes impacta diretamente a receita.  
-        Como normalmente é mais caro conquistar um novo cliente do que manter um cliente atual,
-        prever churn com antecedência ajuda a orientar ações de retenção, campanhas segmentadas e decisões comerciais.
-        """
+        "Upload a CSV with the original Telco columns (`customerID` optional). Customers are ranked by "
+        "the **expected value of a retention offer**: `p(churn) × success rate × monthly charges × "
+        "horizon − offer cost`."
+    )
+    c1, c2 = st.columns([2, 1])
+    uploaded = c1.file_uploader("Customer CSV", type="csv")
+    use_sample = c2.toggle("Use the sample file (25 holdout customers)", value=uploaded is None)
+    c2.download_button(
+        "Download sample / template",
+        SAMPLE_BATCH.read_bytes(),
+        file_name="sample_batch.csv",
+        mime="text/csv",
     )
 
-    st.markdown("## 🎯 Objetivo")
-    st.markdown(
-        """
-        O objetivo principal foi construir um sistema capaz de:
+    batch = None
+    if uploaded is not None and not use_sample:
+        batch = pd.read_csv(uploaded)
+    elif use_sample:
+        batch = pd.read_csv(SAMPLE_BATCH)
 
-        - prever se um cliente apresenta risco de churn;
-        - estimar a **probabilidade** de cancelamento;
-        - transformar a previsão em uma classificação prática de risco;
-        - permitir análise **individual** e também **em lote** via CSV;
-        - traduzir os resultados em uma linguagem útil para negócio.
-        """
+    if batch is not None:
+        try:
+            ranked = score_customers(batch, assumptions)
+        except ValueError as err:
+            st.error(f"Could not score this file. {err}")
+            ranked = None
+        if ranked is not None:
+            to_contact = ranked[ranked["contact"]]
+            k = st.columns(4)
+            k[0].markdown(ui.kpi("Customers scored", f"{len(ranked):,}"), unsafe_allow_html=True)
+            k[1].markdown(
+                ui.kpi(
+                    "Worth contacting",
+                    f"{len(to_contact):,}",
+                    f"{len(to_contact) / len(ranked):.0%} of the file",
+                ),
+                unsafe_allow_html=True,
+            )
+            k[2].markdown(
+                ui.kpi(
+                    "Expected campaign value",
+                    money(to_contact["expected_value"].sum()),
+                    "contacting only EV > 0",
+                ),
+                unsafe_allow_html=True,
+            )
+            expected_loss = (ranked["churn_probability"] * ranked["revenue_at_risk"]).sum()
+            k[3].markdown(
+                ui.kpi(
+                    "Expected revenue at risk",
+                    money(expected_loss),
+                    f"Σ p(churn) × monthly × {horizon} months",
+                ),
+                unsafe_allow_html=True,
+            )
+
+            c1, c2 = st.columns(2)
+            c1.plotly_chart(
+                charts.segment_bars(ranked), width="stretch", config={"displayModeBar": False}
+            )
+            c2.plotly_chart(
+                charts.probability_histogram(ranked, biz["optimal_threshold"]),
+                width="stretch",
+                config={"displayModeBar": False},
+            )
+
+            cols = [
+                c
+                for c in [
+                    "priority_rank",
+                    ID_COL,
+                    "churn_probability",
+                    "risk_segment",
+                    "expected_value",
+                    "revenue_at_risk",
+                    "contact",
+                    "recommended_action",
+                    "Contract",
+                    "tenure",
+                    "MonthlyCharges",
+                ]
+                if c in ranked.columns
+            ]
+            st.markdown("##### Retention list, ranked by expected value")
+            st.dataframe(
+                ranked[cols],
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "priority_rank": st.column_config.NumberColumn("Rank", width="small"),
+                    "churn_probability": st.column_config.ProgressColumn(
+                        "Churn probability", format="percent", min_value=0, max_value=1
+                    ),
+                    "risk_segment": "Segment",
+                    "expected_value": st.column_config.NumberColumn(
+                        "Expected value", format="$%.0f"
+                    ),
+                    "revenue_at_risk": st.column_config.NumberColumn(
+                        "Revenue at risk", format="$%.0f"
+                    ),
+                    "contact": "Contact?",
+                    "recommended_action": st.column_config.TextColumn(
+                        "Recommended action", width="large"
+                    ),
+                    "MonthlyCharges": st.column_config.NumberColumn("Monthly", format="$%.2f"),
+                },
+            )
+            st.download_button(
+                "Download ranked list (CSV)",
+                ranked.to_csv(index=False).encode("utf-8"),
+                file_name="retention_ranking.csv",
+                mime="text/csv",
+                type="primary",
+            )
+
+# ---------------------------------------------------------------- tab 3: economics
+with tab_biz:
+    holdout = load_predictions(str(HOLDOUT_PATH))
+    oof = load_predictions(str(OOF_PATH))
+    train_curve = profit_curve(
+        oof["churn"], oof["churn_probability"], oof["MonthlyCharges"], assumptions
+    )
+    t_star = optimal_threshold(train_curve)["threshold"]
+    curve = profit_curve(
+        holdout["churn"], holdout["churn_probability"], holdout["MonthlyCharges"], assumptions
     )
 
-    st.markdown("## 📁 Dataset utilizado")
+    def at(t: float) -> pd.Series:
+        return curve.loc[np.isclose(curve["threshold"], t)].iloc[0]
+
+    best, half, everyone = at(t_star), at(0.5), at(0.0)
     st.markdown(
-        """
-        Foi utilizado o dataset **Telco Customer Churn**, amplamente usado em problemas de classificação de churn.
-
-        O conjunto contém informações de clientes de telecom, incluindo:
-
-        - tempo como cliente (`tenure`);
-        - cobrança mensal (`MonthlyCharges`);
-        - cobrança total (`TotalCharges`);
-        - tipo de contrato;
-        - método de pagamento;
-        - serviços adicionais como suporte técnico e segurança online;
-        - variável alvo `Churn`, indicando se o cliente cancelou ou não.
-
-        Após limpeza, o dataset ficou com aproximadamente:
-
-        - **7.032 registros**
-        - **30 features após encoding**
-        """
+        f"Expected profit of a retention campaign on the **{len(holdout):,} holdout customers** the "
+        "model never saw. The threshold is optimised on out-of-fold *training* predictions and then "
+        "applied to the holdout, exactly as it would be in production. Move the sliders in the sidebar "
+        "to change the assumptions."
+    )
+    k = st.columns(4)
+    k[0].markdown(
+        ui.kpi(
+            "Profit-optimal threshold",
+            f"{t_star:.2f}",
+            f"contact {best['contacted_share']:.0%} of customers",
+        ),
+        unsafe_allow_html=True,
+    )
+    k[1].markdown(
+        ui.kpi(
+            "Expected profit at optimum",
+            money(best["profit"]),
+            f"recall {best['recall']:.0%} · precision {best['precision']:.0%}",
+        ),
+        unsafe_allow_html=True,
+    )
+    uplift = best["profit"] - half["profit"]
+    k[2].markdown(
+        ui.kpi("Versus threshold 0.50", money(half["profit"]), f"optimum adds {money(uplift)}"),
+        unsafe_allow_html=True,
+    )
+    k[3].markdown(
+        ui.kpi(
+            "Versus contacting everyone",
+            money(everyone["profit"]),
+            f"optimum adds {money(best['profit'] - everyone['profit'])}",
+        ),
+        unsafe_allow_html=True,
+    )
+    st.plotly_chart(
+        charts.profit_curve(curve, t_star), width="stretch", config={"displayModeBar": False}
     )
 
-    st.markdown("## 🧹 Etapas de preparação dos dados")
-    st.markdown(
-        """
-        Antes de treinar os modelos, foi necessário preparar os dados.
+    gains = gains_table(holdout["churn"], holdout["churn_probability"], n_bins=10)
+    g20 = gains.iloc[1]
+    c1, c2 = st.columns([1.3, 1])
+    c1.plotly_chart(charts.gains_chart(gains), width="stretch", config={"displayModeBar": False})
+    with c2:
+        st.markdown("##### Capacity view")
+        st.markdown(
+            f"Contacting the **{g20['population_share']:.0%} highest-risk customers captures "
+            f"{g20['cumulative_gain']:.0%} of the customers who would leave**, "
+            f"{g20['lift']:.1f}x better than random targeting."
+        )
+        st.markdown("##### Risk segments (holdout)")
+        seg = pd.DataFrame(META["risk_segments"])
+        st.dataframe(
+            seg[["name", "min_probability", "share", "observed_churn_rate", "action"]],
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "name": "Segment",
+                "min_probability": st.column_config.NumberColumn("p ≥", format="%.2f"),
+                "share": st.column_config.NumberColumn("Customers", format="percent"),
+                "observed_churn_rate": st.column_config.NumberColumn(
+                    "Churn rate", format="percent"
+                ),
+                "action": st.column_config.TextColumn("Playbook", width="large"),
+            },
+        )
 
-        ### 1. Inspeção inicial
-        Foram analisados:
-        - tipos de dados;
-        - valores ausentes;
-        - estrutura das colunas;
-        - distribuição da variável alvo.
-
-        ### 2. Correção de tipos
-        A coluna `TotalCharges` veio como texto (`object`) e foi convertida para numérico.
-
-        ### 3. Tratamento de valores ausentes
-        Registros inconsistentes foram removidos após conversão segura da coluna `TotalCharges`.
-
-        ### 4. Remoção de coluna irrelevante
-        A coluna `customerID` foi removida, pois era apenas identificador e não contribuía para a previsão.
-
-        ### 5. Conversão da target
-        A variável `Churn` foi mapeada para:
-        - `0` = não churn
-        - `1` = churn
-
-        ### 6. Encoding
-        Variáveis categóricas foram transformadas em formato numérico com **One-Hot Encoding**,
-        permitindo o uso pelos algoritmos de Machine Learning.
-        """
+# ---------------------------------------------------------------- tab 4: model card
+with tab_card:
+    data, split, cal = META["data"], META["split"], META["calibration"]
+    st.markdown("#### Model card")
+    st.caption(
+        f"Every number on this page is read from `models/model_metadata.json`, written by "
+        f"`python -m src.train` on {META['trained_at']}."
     )
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown(
+            f"""
+**Intended use.** Rank existing telecom customers by churn risk and by the expected value of a
+retention offer, and explain each score. Decision support for a retention team, not an
+automated decision about individuals.
 
-    st.markdown("## 📊 Análise exploratória")
-    st.markdown(
-        """
-        Durante a análise exploratória, alguns padrões importantes foram identificados:
+**Model.** `{META["selected_model"]}` inside a scikit-learn pipeline (feature building →
+`ColumnTransformer` → estimator), wrapped in calibration: {cal["method"]}.
+Selected by mean CV {META["selection_metric"].replace("_", "-").upper()}.
 
-        - clientes com **menos tempo de relacionamento** tendem a cancelar mais;
-        - contratos **mensais** apresentam churn muito maior do que contratos anuais e bianuais;
-        - clientes com **cobrança mensal mais alta** tendem a apresentar maior risco;
-        - ausência de **suporte técnico** e **segurança online** aparece associada a churn mais elevado.
+**Data.** {data["source"]}: {data["rows"]:,} customers, churn rate {data["churn_rate"]:.1%}.
+{data["blank_total_charges"]} blank `TotalCharges` values, all with tenure 0, set to 0.
+"""
+        )
+    with c2:
+        st.markdown(
+            f"""
+**Validation.** {split["strategy"]} ({split["train_rows"]:,} / {split["holdout_rows"]:,}),
+{split["cv"]}. Preprocessing and resampling are fitted inside each fold. The holdout was
+used once, for the numbers below.
 
-        Esses insights foram importantes porque ajudaram a validar o problema de negócio e
-        orientar a interpretação posterior dos modelos.
-        """
+**Decision rule.** Contact customers with calibrated probability ≥
+{biz["optimal_threshold"]:.2f}, the threshold that maximises expected profit on out-of-fold
+training predictions under the default assumptions.
+
+**Limitations.** Public, fictional IBM sample; single snapshot with no time dimension;
+economic assumptions are illustrative; the model predicts risk, not the uplift of an offer.
+"""
+        )
+
+    rows = []
+    for name, r in META["model_comparison"].items():
+        rows.append(
+            {
+                "Model": name,
+                "CV ROC-AUC": r["cv"]["roc_auc"]["mean"],
+                "CV PR-AUC": r["cv"]["pr_auc"]["mean"],
+                "CV Brier": r["cv"]["brier"]["mean"],
+                "Holdout ROC-AUC": r["holdout"]["roc_auc"],
+                "Holdout PR-AUC": r["holdout"]["pr_auc"],
+                "Holdout Brier": r["holdout"]["brier"],
+            }
+        )
+    final = META["final_model"]
+    rows.append(
+        {
+            "Model": "Final: " + META["selected_model"] + " + calibration",
+            "CV ROC-AUC": final["cv"]["roc_auc"]["mean"],
+            "CV PR-AUC": final["cv"]["pr_auc"]["mean"],
+            "CV Brier": final["cv"]["brier"]["mean"],
+            "Holdout ROC-AUC": final["holdout"]["roc_auc"],
+            "Holdout PR-AUC": final["holdout"]["pr_auc"],
+            "Holdout Brier": final["holdout"]["brier"],
+        }
     )
+    st.markdown("##### Model comparison")
+    st.dataframe(pd.DataFrame(rows).style.format(precision=3), hide_index=True, width="stretch")
 
-    st.markdown("## 🤖 Modelos testados")
-    st.markdown(
-        """
-        Foram testadas diferentes abordagens para comparar desempenho:
-
-        ### 1. Logistic Regression
-        Foi utilizada como **baseline**, por ser:
-        - simples;
-        - rápida;
-        - interpretável;
-        - muito usada em problemas de churn.
-
-        ### 2. Logistic Regression com SMOTE
-        Como a base apresentava desbalanceamento entre as classes,
-        foi aplicada a técnica **SMOTE (Synthetic Minority Over-sampling Technique)** para balancear a classe minoritária.
-
-        Isso foi feito porque, em churn, o que mais importa muitas vezes não é a acurácia geral,
-        mas sim a capacidade de detectar clientes que realmente estão em risco.
-
-        ### 3. Random Forest
-        Também foi treinado um modelo de Random Forest para comparação,
-        buscando avaliar ganhos em robustez, não linearidade e feature importance.
-        """
+    thr = final["holdout_at_optimal_threshold"]
+    k = st.columns(4)
+    k[0].markdown(
+        ui.kpi("Holdout ROC-AUC", f"{final['holdout']['roc_auc']:.3f}"), unsafe_allow_html=True
     )
-
-    st.markdown("## ⚖️ Desbalanceamento de classes")
-    st.markdown(
-        """
-        A variável alvo apresentou a seguinte distribuição aproximada:
-
-        - **73,4%** clientes sem churn
-        - **26,6%** clientes com churn
-
-        Isso significa que o problema é desbalanceado.
-
-        Sem tratamento, o modelo tende a acertar melhor os clientes estáveis,
-        mas pode falhar justamente em detectar os clientes que vão cancelar.
-
-        Por esse motivo, foi aplicada a técnica **SMOTE** no conjunto de treino.
-        """
+    k[1].markdown(
+        ui.kpi("Holdout PR-AUC", f"{final['holdout']['pr_auc']:.3f}"), unsafe_allow_html=True
     )
-
-    st.markdown("## 📈 Resultados dos modelos")
-    st.markdown(
-        """
-        Durante os testes, os resultados mais relevantes foram:
-
-        ### Logistic Regression (baseline)
-        - **Accuracy:** ~0.79
-        - **Recall da classe churn:** ~0.52
-        - **Precision da classe churn:** ~0.62
-
-        Interpretação:
-        o modelo apresentou bom desempenho geral, mas ainda deixava escapar muitos clientes que realmente dariam churn.
-
-        ### Logistic Regression + SMOTE
-        - **Accuracy:** ~0.76
-        - **Recall da classe churn:** ~0.67
-        - **Precision da classe churn:** ~0.54
-
-        Interpretação:
-        houve queda pequena de accuracy, mas aumento importante na capacidade de detectar churn.
-        Em cenários de retenção, esse trade-off costuma ser desejável.
-
-        ### Random Forest
-        - **Accuracy:** ~0.76
-        - **Recall da classe churn:** ~0.57
-        - **Precision da classe churn:** ~0.54
-
-        Interpretação:
-        o Random Forest ficou competitivo, mas a Logistic Regression com SMOTE
-        apresentou melhor sensibilidade para detectar clientes em risco.
-        """
+    k[2].markdown(
+        ui.kpi(
+            f"Recall @ {thr['threshold']:.2f}",
+            f"{thr['recall']:.1%}",
+            f"precision {thr['precision']:.1%}",
+        ),
+        unsafe_allow_html=True,
     )
-
-    st.markdown("## 🧠 Principais variáveis relevantes")
-    st.markdown(
-        """
-        A análise dos coeficientes e das importâncias das variáveis mostrou que alguns fatores são especialmente relevantes:
-
-        ### Fatores associados a maior churn
-        - contrato mensal (`Month-to-month`);
-        - internet fibra ótica;
-        - pagamento por cheque eletrônico;
-        - ausência de suporte técnico;
-        - ausência de segurança online;
-        - cobrança mensal mais elevada;
-        - menor tempo como cliente.
-
-        ### Fatores associados a menor churn
-        - contrato de um ou dois anos;
-        - suporte técnico;
-        - segurança online;
-        - clientes com mais tempo de relacionamento;
-        - clientes com maior histórico de faturamento total.
-        """
+    k[3].markdown(
+        ui.kpi(
+            "Holdout Brier score",
+            f"{final['holdout']['brier']:.3f}",
+            f"log loss {final['holdout']['log_loss']:.3f}",
+        ),
+        unsafe_allow_html=True,
     )
-
-    st.markdown("## 🏗️ Como o app foi construído")
-    st.markdown(
-        """
-        O app foi desenvolvido em **Streamlit** para transformar o modelo em um produto interativo.
-
-        Ele possui duas frentes principais:
-
-        ### 1. Previsão individual
-        Permite preencher o perfil de um cliente e obter:
-        - probabilidade de churn;
-        - nível de risco;
-        - interpretação textual dos principais sinais de risco.
-
-        ### 2. Previsão em lote
-        Permite enviar um arquivo CSV com vários clientes e gerar:
-        - previsão por cliente;
-        - probabilidade de churn;
-        - classificação de risco;
-        - gráfico de distribuição;
-        - ranking dos clientes mais críticos;
-        - download do resultado final.
-        """
+    c1, c2 = st.columns(2)
+    c1.plotly_chart(
+        charts.calibration_chart(cal), width="stretch", config={"displayModeBar": False}
     )
-
-    st.markdown("## 💼 Valor de negócio do projeto")
-    st.markdown(
-        """
-        Esse projeto não foi pensado apenas como exercício técnico.
-
-        Ele simula um caso real de uso em que uma empresa pode:
-
-        - priorizar clientes com maior risco;
-        - orientar campanhas de retenção;
-        - reduzir cancelamentos;
-        - apoiar áreas de CRM, comercial e customer success;
-        - transformar dados em ação prática.
-
-        Ou seja, além da parte analítica, o projeto também demonstra preocupação com
-        **aplicação real**, **interpretação** e **entrega de valor**.
-        """
+    c2.plotly_chart(
+        charts.shap_global(META["shap"]["global"]),
+        width="stretch",
+        config={"displayModeBar": False},
     )
-
-    st.markdown("## 🛠️ Stack utilizada")
-    st.markdown(
-        """
-        - **Python**
-        - **Pandas**
-        - **NumPy**
-        - **Scikit-learn**
-        - **imbalanced-learn (SMOTE)**
-        - **Plotly**
-        - **Streamlit**
-        - **Joblib**
-        """
-    )
-
-    st.markdown("## 👀 O que este projeto demonstra")
-    st.markdown(
-        """
-        Para recrutadores e avaliadores técnicos, este projeto evidencia capacidade de:
-
-        - estruturar um problema de negócio como problema de Machine Learning;
-        - limpar e preparar dados reais;
-        - realizar análise exploratória com interpretação;
-        - lidar com desbalanceamento de classes;
-        - comparar modelos;
-        - interpretar resultados;
-        - transformar modelo em aplicação interativa;
-        - construir uma solução utilizável por usuários não técnicos.
-        """
-    )
-
-    st.markdown("## ✅ Resumo final")
-    st.markdown(
-        """
-        Em resumo, este projeto foi desenvolvido para ir além de um notebook de modelagem.
-
-        A proposta foi construir uma solução completa de ponta a ponta, cobrindo:
-
-        - entendimento do problema;
-        - tratamento de dados;
-        - modelagem;
-        - avaliação;
-        - interpretação;
-        - deploy em Streamlit.
-
-        O resultado é uma aplicação que pode ser usada tanto como **case de portfólio**
-        quanto como base para evoluções futuras, como:
-        - pipeline profissional com `Pipeline` do scikit-learn;
-        - explicabilidade avançada com SHAP;
-        - deploy em nuvem;
-        - integração com API.
-        """
+    v = META["versions"]
+    st.caption(
+        f"Python {v['python']} · scikit-learn {v['scikit-learn']} · XGBoost {v['xgboost']} · "
+        f"training time {META['training_seconds']}s"
     )
