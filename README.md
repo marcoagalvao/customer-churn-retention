@@ -6,12 +6,12 @@
 
 [![CI](https://github.com/marcoagalvao/customer-churn-retention/actions/workflows/ci.yml/badge.svg)](https://github.com/marcoagalvao/customer-churn-retention/actions/workflows/ci.yml)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-257de0?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Streamlit app](https://img.shields.io/badge/Streamlit-Open%20the%20app-257de0?style=flat-square&logo=streamlit&logoColor=white)](https://customer-churn-retention.streamlit.app/)
+[![Streamlit app](https://img.shields.io/badge/Streamlit-Open%20the%20app-257de0?style=flat-square&logo=streamlit&logoColor=white)](https://customer-churn-retention-marcoagalvao.streamlit.app/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-REST%20API-157A5C?style=flat-square&logo=fastapi&logoColor=white)](#rest-api-fastapi)
 [![scikit-learn](https://img.shields.io/badge/scikit--learn-1.8-f47230?style=flat-square&logo=scikitlearn&logoColor=white)](https://scikit-learn.org/)
 [![XGBoost](https://img.shields.io/badge/XGBoost-calibrated-f47230?style=flat-square)](https://xgboost.ai/)
 
-**[Open the live app →](https://customer-churn-retention.streamlit.app/)** &nbsp;·&nbsp;
+**[Open the live app →](https://customer-churn-retention-marcoagalvao.streamlit.app/)** &nbsp;·&nbsp;
 **[EDA notebook →](notebooks/01_eda.ipynb)** &nbsp;·&nbsp;
 **[Model evaluation notebook →](notebooks/02_model_evaluation.ipynb)**
 
